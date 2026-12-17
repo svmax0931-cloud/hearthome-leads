@@ -137,7 +137,7 @@ async function afterLogin() {
 /* ---------- 主程式與選單 ---------- */
 const isAdmin = function () { return state.acc && state.acc.role === 'admin'; };
 const PAGES = [
-  { id: 'today', label: '今日名單' }, { id: 'cond', label: '明天條件' }, { id: 'appts', label: '約看' }, { id: 'dash', label: '成效' },
+  { id: 'today', label: '今日名單' }, { id: 'contacted', label: '已打追蹤' }, { id: 'cond', label: '明天條件' }, { id: 'appts', label: '約看' }, { id: 'dash', label: '成效' },
   { id: 'a-over', label: '總覽', admin: true }, { id: 'a-leads', label: '審核', admin: true }, { id: 'a-users', label: '帳號', admin: true },
   { id: 'a-audit', label: '紀錄', admin: true }, { id: 'a-set', label: '設定', admin: true }, { id: 'more', label: '通知／安裝' }
 ];
@@ -154,7 +154,7 @@ function startApp() {
 function go(id) {
   state.page = id;
   Array.prototype.forEach.call($('nav').children, function (b) { b.classList.toggle('on', b.getAttribute('data-page') === id); });
-  const map = { today: renderToday, cond: renderCond, appts: renderAppts, dash: renderDash, 'a-over': renderOverview, 'a-leads': renderLeads,
+  const map = { today: renderToday, contacted: renderContacted, cond: renderCond, appts: renderAppts, dash: renderDash, 'a-over': renderOverview, 'a-leads': renderLeads,
     'a-users': renderUsers, 'a-audit': renderAudit, 'a-set': renderSettings, more: renderMore };
   $('view').replaceChildren(el('p', { class: 'hint', text: '讀取中…' }));
   (map[id] || renderToday)();
@@ -235,7 +235,7 @@ function phoneSheet(i) {
   openSheet('房東電話', el('div', null, el('p', { class: 'hint', text: '只有你和管理者看得到，修改都有紀錄。' }), el('label', null, '電話', inp),
     el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: '儲存', onclick: async function () {
       const r = await call('staff.phone.set', { id: i.id, phone: inp.value.trim() }, '已儲存');
-      if (r) { closeSheet(); renderToday(); }
+      if (r) { closeSheet(); refreshCurrent(); }
     } }), el('button', { type: 'button', text: '取消', onclick: closeSheet }))));
 }
 const FULL_RESULTS = ['未接通', '接通－有興趣', '接通－考慮中', '接通－已約看', '接通－房東已自行租出', '接通－暫不需要', '接通－拒絕'];
@@ -256,7 +256,7 @@ function resultSheet(i) {
     submit.disabled = false;
     if (!r) return;
     closeSheet(); toast('已記錄。' + (r.advice ? '建議：' + r.advice : '') + (r.nextDay ? '（' + r.nextDay + '）' : ''));
-    renderToday();
+    refreshCurrent();
   } });
   const pick = function (val) {
     chosen = val; submit.disabled = !val; extra.replaceChildren();
@@ -278,7 +278,7 @@ function entrustSheet(i) {
     el('label', null, m1, '簽委託書'), el('label', null, m2, 'LINE同意'), el('label', null, '同意日期', dt),
     el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: '確認已委託', onclick: async function () {
       const r = await call('staff.markEntrusted', { id: i.id, method: m2.checked ? 'LINE同意' : '簽委託書', agreedOn: dt.value }, '已記錄為已委託');
-      if (r) { closeSheet(); renderToday(); }
+      if (r) { closeSheet(); refreshCurrent(); }
     } }), el('button', { type: 'button', text: '取消', onclick: closeSheet }))));
 }
 async function copyText(t) {
@@ -313,13 +313,98 @@ function manualAddSheet() {
   openSheet('貼 591 連結加入', el('div', null, el('p', { class: 'hint', text: '591 自動抓取失敗時用。加入後要管理者核准文案，系統不會在 591 發任何東西。' }), f));
 }
 document.addEventListener('visibilitychange', function () {
-  if (document.visibilityState !== 'visible' || !state.idToken || state.page !== 'today') return;
+  if (document.visibilityState !== 'visible' || !state.idToken || (state.page !== 'today' && state.page !== 'contacted')) return;
   let id = null; try { id = sessionStorage.getItem('pendingCallLead'); sessionStorage.removeItem('pendingCallLead'); } catch (e) { id = null; }
-  renderToday(true).then(function () {
+  const page = state.page;
+  (page === 'contacted' ? renderContacted() : renderToday(true)).then(function () {
+    if (state.page !== page) return;
     if (!id) return;
     api('staff.leadDetail', { id: id }).then(function (r) { if (r && r.ok) resultSheet({ id: id, title: r.lead.title, address: r.lead.address, quickResults: ['拒絕', '未接通', '有興趣', '暫不需要', '已約看'] }); });
   });
 });
+
+/* ---------- 已打追蹤（階段 28） ---------- */
+const CONTACTED_FILTERS = [['all', '全部'], ['noanswer', '未接通'], ['connected', '有人接'], ['booked', '已約成'], ['entrusted', '已委託']];
+state.ct = { q: '', filter: 'all', data: null };
+function refreshCurrent() {
+  if (state.page === 'contacted') renderContacted(true);
+  else renderToday();
+}
+async function renderContacted(keep) {
+  if (!keep || !state.ct.data) {
+    const r = await api('staff.contacted', {});
+    if (state.page !== 'contacted') return;
+    if (!r || r.ok === false) {
+      const msg = r && r.error === 'unknown_route' ? '後端尚未更新「已打追蹤」，請管理者更新 m2routes.gs 並重新部署。' : errText(r && r.error);
+      setView(el('p', { class: 'err', text: msg })); return;
+    }
+    state.ct.data = r;
+  }
+  const data = state.ct.data;
+  const search = el('input', { type: 'search', placeholder: '搜尋房東姓名、標題、地址、備註', value: state.ct.q });
+  const chips = el('div', { class: 'chips' });
+  const listBox = el('div');
+  const countEl = el('p', { class: 'hint' });
+  function matchQ(i, q) {
+    if (!q) return true;
+    return [i.ownerName, i.title, i.address, i.area, i.note, i.staffName].concat((i.recentCalls || []).map(function (c) { return c.note; }))
+      .some(function (v) { return String(v || '').toLowerCase().indexOf(q) >= 0; });
+  }
+  function passFilter(i, f) {
+    if (f === 'noanswer') return !i.connected;
+    if (f === 'connected') return !!i.connected;
+    if (f === 'booked') return !!i.booked;
+    if (f === 'entrusted') return !!i.entrusted;
+    return true;
+  }
+  function draw() {
+    const q = state.ct.q.trim().toLowerCase();
+    const base = data.items.filter(function (i) { return matchQ(i, q); });
+    chips.replaceChildren.apply(chips, CONTACTED_FILTERS.map(function (f) {
+      const n = base.filter(function (i) { return passFilter(i, f[0]); }).length;
+      return el('button', { type: 'button', class: state.ct.filter === f[0] ? 'chip on' : 'chip', text: f[1] + ' ' + n, onclick: function () { state.ct.filter = f[0]; draw(); } });
+    }));
+    const shown = base.filter(function (i) { return passFilter(i, state.ct.filter); });
+    countEl.textContent = (data.scope === 'all' ? '全部業務' : '我負責的') + '・共 ' + data.items.length + ' 位聯絡過的房東，目前顯示 ' + shown.length + ' 位';
+    listBox.replaceChildren.apply(listBox, shown.length ? shown.map(contactedCard) : [el('div', { class: 'card' }, data.items.length ? '沒有符合條件的房東。' : '還沒有打過電話的房東。回報通話結果後，就會出現在這裡。')]);
+  }
+  search.addEventListener('input', function () { state.ct.q = search.value; draw(); });
+  draw();
+  setView(el('div', { class: 'card' }, el('h2', { text: '已打追蹤' }), search, chips, countEl,
+      el('div', { class: 'row' }, el('button', { type: 'button', text: '重新整理', onclick: function () { renderContacted(); } }))),
+    listBox,
+    el('p', { class: 'hint', text: '電話不會直接顯示在清單上；點「查看／撥打電話」才會顯示號碼，每次查看都有紀錄。' }));
+}
+function contactedCard(i) {
+  const entrusted = !!i.entrusted;
+  const badges = [
+    el('span', { class: 'badge ' + (i.connected ? 'green' : 'red'), text: i.connected ? '✔ 有人接（已接通）' : '✘ 未接通' }),
+    el('span', { class: 'badge ' + (i.booked ? 'green' : ''), text: i.booked ? '✔ 已約成' : '未約成' }),
+    entrusted ? el('span', { class: 'badge green', text: '已委託' + (i.entrustMethod ? '（' + i.entrustMethod + '）' : '') }) : null,
+    el('span', { class: 'badge', text: '狀態：' + (i.status || '-') }),
+    i.nextDay ? el('span', { class: 'badge ' + (i.nextDay <= todayLocal() ? 'amber' : ''), text: '下次追蹤 ' + i.nextDay }) : null
+  ];
+  const meta = [i.area, i.address].filter(Boolean).join('・');
+  const link = i.url ? el('a', { class: 'lnk591', href: i.url, target: '_blank', rel: 'noopener noreferrer', text: '🔗 開啟 591 物件頁' }) : el('span', { class: 'hint', text: '（沒有 591 連結）' });
+  const calls = i.recentCalls || [];
+  return el('div', { class: 'card lead ct' },
+    el('div', null, badges),
+    el('h3', null, i.title || i.id),
+    meta ? el('div', { class: 'meta', text: meta }) : null,
+    el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '591 連結' }), link),
+    el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '房東姓名' }), el('span', { text: i.ownerName || '（未填）' })),
+    el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '房東電話' }),
+      el('button', { type: 'button', class: 'primary small', text: i.hasPhone ? '📞 查看／撥打電話' : '＋ 補電話', onclick: function () { i.hasPhone ? dialSheet(i) : phoneSheet(i); } })),
+    (isAdmin() || i.staffName) ? el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '負責業務' }), el('span', { text: i.staffName || '（未指派）' })) : null,
+    el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '最後通話' }), el('span', { text: (i.lastCallAt ? i.lastCallAt.slice(0, 16) : '—') + '・' + (i.lastResult || '尚無結果') + '・共 ' + (i.callCount || 0) + ' 通' })),
+    el('div', { class: 'note-box' }, el('b', { text: '備註：' }), i.note || '（無）'),
+    calls.length ? el('div', { class: 'calls' }, el('div', { class: 'hint', text: '最近通話紀錄' }),
+      el('table', null, calls.map(function (c) { return el('tr', null, el('td', { text: String(c.at || '').slice(5, 16) }), el('td', { text: c.result }), el('td', { text: c.note || '' })); }))) : null,
+    el('div', { class: 'row' },
+      el('button', { type: 'button', class: 'primary', text: '回報／補備註', onclick: function () { resultSheet(i); } }),
+      entrusted ? null : el('button', { type: 'button', text: '已委託', onclick: function () { entrustSheet(i); } }),
+      el('button', { type: 'button', text: '完整紀錄', onclick: function () { detailSheet(i); } })));
+}
 
 /* ---------- 明天條件 ---------- */
 function parseList(raw) {
