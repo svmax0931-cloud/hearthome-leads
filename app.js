@@ -6,6 +6,10 @@
 const CFG = window.APP_CONFIG || {};
 const $ = function (id) { return document.getElementById(id); };
 const FB_VERSION = '10.14.1';
+const PROPERTY_TYPES = ['分租套房', '獨立套房', '三房兩廳', '二房一廳', '整棟', '旅館'];
+const CITY_AREAS = {
+  '桃園市': ['桃園區', '龜山區', '中壢區', '八德區', '蘆竹區', '平鎮區', '楊梅區', '大溪區', '大園區', '龍潭區', '新屋區', '觀音區', '復興區']
+};
 const state = { idToken: '', exp: 0, email: '', gname: '', acc: null, page: '', timer: null, loginWaiters: [] };
 
 /* ---------- 小工具 ---------- */
@@ -155,7 +159,15 @@ function go(id) {
   $('view').replaceChildren(el('p', { class: 'hint', text: '讀取中…' }));
   (map[id] || renderToday)();
 }
-function setView() { $('view').replaceChildren.apply($('view'), arguments); }
+function setView() {
+  const nodes = [];
+  (function collect(c) {
+    if (c == null || c === false) return;
+    if (Array.isArray(c)) { c.forEach(collect); return; }
+    nodes.push(c.nodeType ? c : document.createTextNode(String(c)));
+  })(Array.prototype.slice.call(arguments));
+  $('view').replaceChildren.apply($('view'), nodes);
+}
 
 /* ---------- 今日名單 ---------- */
 function goalCard(r) {
@@ -310,6 +322,50 @@ document.addEventListener('visibilitychange', function () {
 });
 
 /* ---------- 明天條件 ---------- */
+function parseList(raw) {
+  return String(raw || '').split(/[、,，\s]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+}
+function makeMultiSelect(opts) {
+  const summary = el('summary');
+  const listEl = el('div', { class: 'msel-list' });
+  const box = el('details', { class: 'msel' }, summary, listEl);
+  let items = [], allCb = null, cbs = [];
+  function updateSummary() {
+    if (allCb && allCb.checked) { summary.textContent = opts.allLabel; return; }
+    const picked = cbs.filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
+    summary.textContent = picked.length ? picked.join('、') : (opts.emptyLabel || '請選擇');
+  }
+  function setOptions(newItems, initialRaw) {
+    items = newItems.slice();
+    listEl.replaceChildren();
+    cbs = [];
+    const tokens = parseList(initialRaw);
+    const isAll = !tokens.length ? !!opts.defaultAll : (tokens.indexOf('全部') >= 0 || tokens.indexOf('全部都抓') >= 0 || (items.length && items.every(function (x) { return tokens.indexOf(x) >= 0; })));
+    allCb = el('input', { type: 'checkbox', checked: isAll });
+    allCb.addEventListener('change', function () {
+      if (allCb.checked) cbs.forEach(function (c) { c.checked = false; });
+      updateSummary();
+    });
+    listEl.append(el('label', { class: 'msel-all' }, allCb, opts.allLabel));
+    items.forEach(function (name) {
+      const cb = el('input', { type: 'checkbox', value: name, checked: !isAll && tokens.indexOf(name) >= 0 });
+      cb.addEventListener('change', function () {
+        if (cb.checked && allCb) allCb.checked = false;
+        if (!cbs.some(function (c) { return c.checked; }) && allCb && opts.fallbackAll) allCb.checked = true;
+        updateSummary();
+      });
+      cbs.push(cb);
+      listEl.append(el('label', null, cb, name));
+    });
+    updateSummary();
+  }
+  function getValue() {
+    if (allCb && allCb.checked) return opts.allValue !== undefined ? opts.allValue : items.join('、');
+    return cbs.filter(function (c) { return c.checked; }).map(function (c) { return c.value; }).join('、');
+  }
+  setOptions(opts.items || [], opts.initial || '');
+  return { el: box, setOptions: setOptions, getValue: getValue };
+}
 async function renderCond(dayArg) {
   const day = typeof dayArg === 'string' ? dayArg : tomorrowLocal();
   const r = await api('staff.conditionGet', { day: day });
@@ -317,10 +373,39 @@ async function renderCond(dayArg) {
   if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
   const m = r.mine || {}, d = r.defaultCondition || {};
   const v = function (k) { return m[k] !== undefined && m[k] !== '' && m[k] !== null ? m[k] : ''; };
+  const typeSel = makeMultiSelect({
+    items: PROPERTY_TYPES,
+    initial: v('type') || d.type || '全部',
+    allLabel: '全部（6 種房型全抓）',
+    allValue: '全部',
+    defaultAll: true,
+    fallbackAll: true
+  });
+  const cities = Object.keys(CITY_AREAS);
+  const initAreaRaw = v('area') || d.area || '桃園區、龜山區';
+  const initTokens = parseList(initAreaRaw);
+  let initCity = cities[0];
+  cities.forEach(function (c) {
+    if (CITY_AREAS[c].some(function (a) { return initTokens.indexOf(a) >= 0; })) initCity = c;
+  });
+  const citySel = el('select', { name: 'city' }, cities.map(function (c) { return el('option', { value: c, text: c, selected: c === initCity }); }));
+  const areaSel = makeMultiSelect({
+    items: CITY_AREAS[initCity],
+    initial: initAreaRaw,
+    allLabel: '全部（全' + initCity + '）',
+    emptyLabel: '請選擇行政區',
+    defaultAll: false,
+    fallbackAll: false
+  });
+  citySel.addEventListener('change', function () {
+    const c = citySel.value;
+    areaSel.setOptions(CITY_AREAS[c] || [], '');
+  });
   const f = el('form', { class: 'card' }, el('h2', { text: '填開發條件' }),
     el('label', null, '適用日', el('input', { type: 'date', name: 'day', value: r.day, min: tomorrowLocal() })),
-    el('label', null, '物件類型', el('input', { name: 'type', value: v('type'), placeholder: d.type || '' })),
-    el('label', null, '地區', el('input', { name: 'area', value: v('area'), placeholder: d.area || '' })),
+    el('div', { class: 'field' }, el('span', { class: 'field-lbl', text: '物件類型（點選展開可複選）' }), typeSel.el),
+    el('label', null, '縣市', citySel),
+    el('div', { class: 'field' }, el('span', { class: 'field-lbl', text: '行政區（點選展開可複選）' }), areaSel.el),
     el('label', null, '租金上限（空白＝不限）', el('input', { name: 'rentMax', inputmode: 'numeric', value: v('rentMax') })),
     el('label', null, '範圍公里（空白＝用行政區）', el('input', { name: 'km', inputmode: 'decimal', value: v('km') })),
     el('label', null, '想要的筆數（空白＝不限）', el('input', { name: 'count', inputmode: 'numeric', value: v('count') })),
@@ -331,7 +416,9 @@ async function renderCond(dayArg) {
   f.addEventListener('submit', async function (e) {
     e.preventDefault();
     const fd = f.elements;
-    const res = await call('staff.condition', { day: fd.day.value, type: fd.type.value.trim(), area: fd.area.value.trim(), rentMax: fd.rentMax.value.trim(), km: fd.km.value.trim(),
+    const areaVal = areaSel.getValue();
+    if (!fd.paused.checked && !areaVal) { toast('請至少選擇一個行政區', true); return; }
+    const res = await call('staff.condition', { day: fd.day.value, type: typeSel.getValue(), area: areaVal, rentMax: fd.rentMax.value.trim(), km: fd.km.value.trim(),
       count: fd.count.value.trim(), note: fd.note.value.trim(), paused: fd.paused.checked }, '已儲存');
     if (res) renderCond(fd.day.value);
   });

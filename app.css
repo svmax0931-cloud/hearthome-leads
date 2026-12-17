@@ -43,3 +43,14 @@ table { width:100%; border-collapse:collapse; font-size:14px; } th, td { text-al
 a.telbtn { display:block; text-align:center; background:var(--ok); color:#fff; text-decoration:none; padding:14px; border-radius:12px; font-size:18px; font-weight:700; margin-top:8px; }
 .pre { white-space:pre-wrap; background:#f6f3ee; padding:10px; border-radius:10px; font-size:14px; }
 code { background:#eee; padding:1px 5px; border-radius:5px; }
+
+.field { margin:8px 0; }
+.field-lbl { display:block; font-size:14px; color:var(--mute); margin-bottom:4px; }
+details.msel { border:1px solid #cfc8bb; border-radius:10px; background:#fff; }
+details.msel summary { list-style:none; cursor:pointer; padding:10px 32px 10px 10px; font-size:16px; color:var(--ink); position:relative; user-select:none; }
+details.msel summary::-webkit-details-marker { display:none; }
+details.msel summary::after { content:"▾"; position:absolute; right:12px; top:50%; transform:translateY(-50%); color:var(--mute); }
+details.msel[open] summary::after { content:"▴"; }
+details.msel .msel-list { border-top:1px solid var(--line); padding:8px 10px; display:grid; grid-template-columns:repeat(auto-fill,minmax(115px,1fr)); gap:6px 10px; max-height:240px; overflow:auto; }
+details.msel .msel-list label { display:flex; align-items:center; margin:0; font-size:15px; color:var(--ink); cursor:pointer; }
+details.msel .msel-all { grid-column:1 / -1; padding-bottom:6px; border-bottom:1px dashed var(--line); font-weight:600; }
