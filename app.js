@@ -1,0 +1,500 @@
+/* 心巢｜桃園房東開發 PWA 前端（M2）。純靜態，不含任何金鑰。
+ * 所有資料都經 Apps Script Web App（POST，Content-Type: text/plain 以避免 CORS 預檢）。
+ * 規則：不自動傳訊息給房東；私訊與 LINE 一律由業務本人複製後手動送出。 */
+'use strict';
+
+const CFG = window.APP_CONFIG || {};
+const $ = function (id) { return document.getElementById(id); };
+const FB_VERSION = '10.14.1';
+const state = { idToken: '', exp: 0, email: '', gname: '', acc: null, page: '', timer: null, loginWaiters: [] };
+
+/* ---------- 小工具 ---------- */
+function el(tag, props) {
+  const e = document.createElement(tag);
+  if (props) Object.keys(props).forEach(function (k) {
+    const v = props[k];
+    if (v === false || v == null) return;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k.indexOf('on') === 0) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? '' : v);
+  });
+  Array.prototype.slice.call(arguments, 2).forEach(function add(c) {
+    if (c == null || c === false) return;
+    if (Array.isArray(c)) { c.forEach(add); return; }
+    e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  });
+  return e;
+}
+const ERR = {
+  not_registered: '這個 Google 帳號還沒註冊', pending_approval: '帳號還在等管理者核准', disabled: '帳號已停用', forbidden: '你沒有權限做這件事',
+  invalid_id_token: '登入逾時，請重新登入', wrong_audience: '登入設定與後端不一致（OAUTH_CLIENT_ID）', missing_id_token: '請先登入', email_unverified: 'Google 帳號信箱未驗證',
+  server_error: '伺服器忙碌或出錯，請稍後再試', bad_result: '通話結果不正確', not_found: '找不到這筆資料', bad_state: '這筆目前的狀態不能做這個動作',
+  bad_appointment: '看屋時間格式不正確', bad_method: '請選擇委託方式', bad_phone: '電話格式不正確', name_required: '請填姓名', bad_url: '網址裡找不到 591 物件編號',
+  past_deadline: '已超過今晚截止時間，只能填後天以後', date_not_future: '只能填明天以後的日期', bad_count: '筆數請填 0～200 或留空', network: '連不上伺服器，請檢查網路',
+  bad_response: '伺服器回應格式不對（可能是 Web App 網址或部署版本有誤）', owner_only: '只有擁有者可以做這件事', intake_manual_mode: '目前是手動輸入模式'
+};
+function errText(code) { return ERR[code] || ('操作失敗：' + code); }
+let toastTimer = null;
+function toast(msg, isErr) {
+  const t = $('toast'); t.textContent = msg; t.className = 'toast' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.classList.add('hidden'); }, isErr ? 6000 : 3500);
+}
+function show(id, on) { $(id).classList.toggle('hidden', !on); }
+function pad2(n) { return ('0' + n).slice(-2); }
+function todayLocal() { const d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+function tomorrowLocal() { const d = new Date(Date.now() + 86400000); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+function daysBetween(a, b) { return Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000); }
+function jwtPayload(t) { try { return JSON.parse(decodeURIComponent(escape(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))))); } catch (e) { return null; } }
+function isStandalone() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true; }
+function platform() { const u = navigator.userAgent; if (/iPhone|iPad|iPod/.test(u)) return 'ios'; if (/Android/.test(u)) return 'android'; return 'desktop'; }
+
+/* ---------- Sheet（底部彈窗） ---------- */
+function openSheet(title, body) {
+  const s = $('sheet'); s.replaceChildren(el('h2', { text: title }), body);
+  show('sheet', true); show('sheetMask', true);
+}
+function closeSheet() { show('sheet', false); show('sheetMask', false); $('sheet').replaceChildren(); }
+
+/* ---------- API ---------- */
+function configOk() { return CFG.WEB_APP_URL && CFG.GOOGLE_CLIENT_ID; }
+async function ensureToken() {
+  if (state.idToken && state.exp - Date.now() > 120000) return;
+  await refreshToken();
+}
+function refreshToken() {
+  return new Promise(function (resolve, reject) {
+    if (!window.google || !google.accounts || !google.accounts.id) { reject(new Error('invalid_id_token')); return; }
+    const timer = setTimeout(function () { reject(new Error('invalid_id_token')); }, 9000);
+    state.loginWaiters.push(function (ok) { clearTimeout(timer); ok ? resolve() : reject(new Error('invalid_id_token')); });
+    google.accounts.id.prompt();
+  });
+}
+async function api(route, body, retried) {
+  await ensureToken();
+  let res, txt;
+  try {
+    res = await fetch(CFG.WEB_APP_URL, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({}, body || {}, { route: route, idToken: state.idToken })) });
+    txt = await res.text();
+  } catch (e) { return { ok: false, error: 'network' }; }
+  let json;
+  try { json = JSON.parse(txt); } catch (e) { return { ok: false, error: 'bad_response' }; }
+  if (json && json.ok === false && json.error === 'invalid_id_token' && !retried) {
+    try { state.exp = 0; await refreshToken(); return api(route, body, true); } catch (e) { logoutUi('登入逾時，請重新登入'); return json; }
+  }
+  return json;
+}
+async function call(route, body, okMsg) {
+  const r = await api(route, body);
+  if (!r || r.ok === false) { toast(errText(r && r.error), true); return null; }
+  if (okMsg) toast(okMsg);
+  return r;
+}
+
+/* ---------- 登入 ---------- */
+function onCredential(resp) {
+  const p = jwtPayload(resp.credential);
+  if (!p) { state.loginWaiters.splice(0).forEach(function (f) { f(false); }); return; }
+  state.idToken = resp.credential; state.exp = (p.exp || 0) * 1000; state.email = (p.email || '').toLowerCase(); state.gname = p.name || '';
+  try { sessionStorage.setItem('idToken', state.idToken); } catch (e) { /* 私密瀏覽 */ }
+  const waiters = state.loginWaiters.splice(0);
+  if (waiters.length) { waiters.forEach(function (f) { f(true); }); return; }
+  afterLogin();
+}
+function initGoogle() {
+  if (!window.google || !google.accounts || !google.accounts.id) { setTimeout(initGoogle, 300); return; }
+  google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, callback: onCredential, auto_select: true, cancel_on_tap_outside: false });
+  google.accounts.id.renderButton($('googleBtn'), { theme: 'outline', size: 'large', text: 'signin_with', locale: 'zh-TW' });
+  let saved = ''; try { saved = sessionStorage.getItem('idToken') || ''; } catch (e) { /* ignore */ }
+  const p = saved ? jwtPayload(saved) : null;
+  if (p && p.exp * 1000 - Date.now() > 120000) { onCredential({ credential: saved }); return; }
+  google.accounts.id.prompt();
+}
+function logoutUi(msg) {
+  if (window.google && google.accounts && google.accounts.id) google.accounts.id.disableAutoSelect();
+  try { sessionStorage.removeItem('idToken'); } catch (e) { /* ignore */ }
+  state.idToken = ''; state.exp = 0; state.acc = null; clearInterval(state.timer);
+  ['screenRegister', 'screenPending', 'screenDisabled', 'view', 'nav'].forEach(function (id) { show(id, false); });
+  show('btnLogout', false); $('who').textContent = '尚未登入'; show('screenLogin', true); $('loginMsg').textContent = msg || '';
+}
+async function afterLogin() {
+  show('screenLogin', false); $('who').textContent = state.gname + '（' + state.email + '）'; show('btnLogout', true);
+  const r = await api('me.account', {});
+  if (!r || r.ok === false) { logoutUi(errText(r && r.error)); return; }
+  state.acc = r;
+  ['screenRegister', 'screenPending', 'screenDisabled', 'view', 'nav'].forEach(function (id) { show(id, false); });
+  if (r.status === 'unregistered') { $('regEmail').textContent = state.email; show('screenRegister', true); return; }
+  if (r.status === '待核准') { show('screenPending', true); return; }
+  if (r.status === '停用' || r.enabled === false) { show('screenDisabled', true); return; }
+  startApp();
+}
+
+/* ---------- 主程式與選單 ---------- */
+const isAdmin = function () { return state.acc && state.acc.role === 'admin'; };
+const PAGES = [
+  { id: 'today', label: '今日名單' }, { id: 'cond', label: '明天條件' }, { id: 'appts', label: '約看' }, { id: 'dash', label: '成效' },
+  { id: 'a-over', label: '總覽', admin: true }, { id: 'a-leads', label: '審核', admin: true }, { id: 'a-users', label: '帳號', admin: true },
+  { id: 'a-audit', label: '紀錄', admin: true }, { id: 'a-set', label: '設定', admin: true }, { id: 'more', label: '通知／安裝' }
+];
+function startApp() {
+  const nav = $('nav'); nav.replaceChildren();
+  PAGES.filter(function (p) { return !p.admin || isAdmin(); }).forEach(function (p) {
+    nav.append(el('button', { type: 'button', 'data-page': p.id, text: p.label, onclick: function () { go(p.id); } }));
+  });
+  show('nav', true); show('view', true);
+  go(isAdmin() ? 'a-over' : 'today');
+  clearInterval(state.timer);
+  state.timer = setInterval(function () { if (document.visibilityState === 'visible' && state.page === 'today') renderToday(true); }, Math.max(60, Number(CFG.REFRESH_SECONDS) || 300) * 1000);
+}
+function go(id) {
+  state.page = id;
+  Array.prototype.forEach.call($('nav').children, function (b) { b.classList.toggle('on', b.getAttribute('data-page') === id); });
+  const map = { today: renderToday, cond: renderCond, appts: renderAppts, dash: renderDash, 'a-over': renderOverview, 'a-leads': renderLeads,
+    'a-users': renderUsers, 'a-audit': renderAudit, 'a-set': renderSettings, more: renderMore };
+  $('view').replaceChildren(el('p', { class: 'hint', text: '讀取中…' }));
+  (map[id] || renderToday)();
+}
+function setView() { $('view').replaceChildren.apply($('view'), arguments); }
+
+/* ---------- 今日名單 ---------- */
+function goalCard(r) {
+  const goal = Number(r.goal) || 0, cur = Number(r.current) || 0;
+  const pct = goal ? Math.min(100, Math.round(cur * 100 / goal)) : 0;
+  return el('div', { class: 'goal' }, el('div', { class: 'big', text: r.goalText || ('今日目標 ' + goal + ' 間、目前 ' + cur + ' 間、建議撥打 ' + (r.suggestedCalls || '-') + ' 通') }),
+    el('div', { class: 'bar' }, el('i', { style: 'width:' + pct + '%' })),
+    el('div', { class: 'hint', style: 'color:#d6e8dc', text: '「開發進來」＝房東同意委託招租（簽委託書，或你用 LINE 傳委託書內容後房東回覆同意）。' }));
+}
+function seenKey() { return 'seen:' + state.email + ':' + todayLocal(); }
+function afterBehind() { const t = String(CFG.BEHIND_CHECK_HHMM || '15:00').split(':'); const d = new Date(); return d.getHours() * 60 + d.getMinutes() >= Number(t[0]) * 60 + Number(t[1] || 0); }
+async function renderToday(silent) {
+  const r = await api('staff.worklist', {});
+  if (state.page !== 'today') return;
+  if (!r || r.ok === false) { if (!silent) setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  let seen = null; try { seen = JSON.parse(localStorage.getItem(seenKey()) || 'null'); } catch (e) { seen = null; }
+  const ids = r.items.map(function (i) { return i.id; });
+  const extra = {};
+  if (seen && afterBehind()) r.items.forEach(function (i) { if (seen.ids.indexOf(i.id) < 0) extra[i.id] = true; });
+  try { localStorage.setItem(seenKey(), JSON.stringify({ ids: seen ? Array.from(new Set(seen.ids.concat(ids))) : ids })); } catch (e) { /* ignore */ }
+  const overdue = r.items.filter(function (i) { return i.overdue; });
+  const due = r.items.filter(function (i) { return !i.overdue && i.due; });
+  const rest = r.items.filter(function (i) { return !i.overdue && !i.due; });
+  const group = function (title, arr) { return arr.length ? [el('div', { class: 'grp', text: title + '（' + arr.length + '）' }), arr.map(function (i) { return leadCard(i, extra[i.id]); })] : null; };
+  setView(goalCard(r),
+    el('div', { class: 'row' }, el('button', { type: 'button', text: '重新整理', onclick: function () { renderToday(); } }), el('button', { type: 'button', text: '＋ 貼 591 連結加入', onclick: manualAddSheet })),
+    group('逾期追蹤（優先）', overdue), group('今天到期', due), group('新名單／進行中', rest),
+    r.items.length ? null : el('div', { class: 'card' }, '目前沒有要聯絡的名單。'),
+    el('p', { class: 'hint', text: '超過今日建議通數的新名單會自動順延到明天，不會漏。下午 ' + (CFG.BEHIND_CHECK_HHMM || '15:00') + ' 若今天進度落後，系統會自動補一批，補進來的會標「午後補單」。' }));
+}
+function leadCard(i, isExtra) {
+  const today = todayLocal();
+  const od = i.overdue && i.nextDay ? daysBetween(i.nextDay, today) : 0;
+  const badges = [
+    od > 0 ? el('span', { class: 'badge red', text: '逾期 ' + od + ' 天' }) : null,
+    (!i.overdue && i.due) ? el('span', { class: 'badge amber', text: '今天到期' }) : null,
+    i.isNew ? el('span', { class: 'badge green', text: '新名單' }) : null,
+    isExtra ? el('span', { class: 'badge amber', text: '午後補單' }) : null,
+    i.rentOpportunity ? el('span', { class: 'badge green', text: '代租機會' }) : null,
+    el('span', { class: 'badge', text: i.status })
+  ];
+  const meta = [i.area, i.address, i.layout, i.cost ? ('$' + i.cost) : '', i.ownerName ? ('屋主 ' + i.ownerName) : ''].filter(Boolean).join('・');
+  const title = i.url ? el('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer', text: i.title || i.id }) : (i.title || i.id);
+  return el('div', { class: 'card lead' }, el('div', null, badges), el('h3', null, title), el('div', { class: 'meta', text: meta }),
+    i.advice ? el('div', { class: 'advice', text: '建議：' + i.advice + (i.nextDay ? '（追蹤日 ' + i.nextDay + '）' : '') }) : null,
+    i.note ? el('div', { class: 'meta', text: '備註：' + i.note }) : null,
+    el('div', { class: 'row' },
+      el('button', { type: 'button', class: 'primary', text: i.hasPhone ? '撥打' : '補電話', onclick: function () { i.hasPhone ? dialSheet(i) : phoneSheet(i); } }),
+      el('button', { type: 'button', text: '回報結果', onclick: function () { resultSheet(i); } }),
+      el('button', { type: 'button', text: '已委託', onclick: function () { entrustSheet(i); } }),
+      el('button', { type: 'button', text: '文案／紀錄', onclick: function () { detailSheet(i); } })));
+}
+
+async function dialSheet(i) {
+  const r = await call('staff.phone.get', { id: i.id });
+  if (!r) return;
+  if (!r.phone) { phoneSheet(i); return; }
+  const a = el('a', { class: 'telbtn', href: 'tel:' + r.phone, text: '撥給 ' + (i.ownerName || '房東') + '（' + r.phone + '）',
+    onclick: function () { try { sessionStorage.setItem('pendingCallLead', i.id); } catch (e) { /* ignore */ } } });
+  openSheet('撥打電話', el('div', null, el('p', { class: 'hint', text: '每次查看電話都會留下紀錄。打完回到這裡，會自動跳出回報視窗。' }), a,
+    el('div', { class: 'row' }, el('button', { type: 'button', text: '修改電話', onclick: function () { phoneSheet(i); } }), el('button', { type: 'button', text: '關閉', onclick: closeSheet }))));
+}
+function phoneSheet(i) {
+  const inp = el('input', { inputmode: 'tel', placeholder: '0912345678' });
+  openSheet('房東電話', el('div', null, el('p', { class: 'hint', text: '只有你和管理者看得到，修改都有紀錄。' }), el('label', null, '電話', inp),
+    el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: '儲存', onclick: async function () {
+      const r = await call('staff.phone.set', { id: i.id, phone: inp.value.trim() }, '已儲存');
+      if (r) { closeSheet(); renderToday(); }
+    } }), el('button', { type: 'button', text: '取消', onclick: closeSheet }))));
+}
+const FULL_RESULTS = ['未接通', '接通－有興趣', '接通－考慮中', '接通－已約看', '接通－房東已自行租出', '接通－暫不需要', '接通－拒絕'];
+function resultSheet(i) {
+  let chosen = '';
+  const extra = el('div');
+  const note = el('textarea', { placeholder: '備註（選填）' });
+  const sel = el('select', null, el('option', { value: '', text: '更多結果…' }), FULL_RESULTS.map(function (x) { return el('option', { value: x, text: x }); }));
+  const submit = el('button', { type: 'button', class: 'primary', text: '送出', disabled: true, onclick: async function () {
+    const body = { id: i.id, result: chosen, note: note.value.trim() };
+    const ap = extra.querySelector('[name=appt]'), pl = extra.querySelector('[name=place]'), ro = extra.querySelector('[name=rentedOn]'), tm = extra.querySelector('[name=term]');
+    if (ap && ap.value) body.appointmentAt = ap.value.replace('T', ' ');
+    if (pl && pl.value) body.place = pl.value;
+    if (ro && ro.value) body.rentedOn = ro.value;
+    if (tm && tm.value) body.termMonths = Number(tm.value);
+    submit.disabled = true;
+    const r = await call('staff.call', body);
+    submit.disabled = false;
+    if (!r) return;
+    closeSheet(); toast('已記錄。' + (r.advice ? '建議：' + r.advice : '') + (r.nextDay ? '（' + r.nextDay + '）' : ''));
+    renderToday();
+  } });
+  const pick = function (val) {
+    chosen = val; submit.disabled = !val; extra.replaceChildren();
+    if (val === '已約看' || val === '接通－已約看') extra.append(el('label', null, '看屋時間（選填，填了會排前一天與前一小時提醒）', el('input', { type: 'datetime-local', name: 'appt' })), el('label', null, '看屋地點（選填）', el('input', { name: 'place', placeholder: i.address || '' })));
+    if (val === '接通－房東已自行租出') extra.append(el('label', null, '大約出租日（不確定可留空，系統會 7 天後再問）', el('input', { type: 'date', name: 'rentedOn' })), el('label', null, '租期（月，預設 12）', el('input', { type: 'number', name: 'term', min: '1', max: '60', placeholder: '12' })));
+  };
+  const quick = el('div', { class: 'quick' }, (i.quickResults || ['拒絕', '未接通', '有興趣', '暫不需要', '已約看']).map(function (k) {
+    return el('button', { type: 'button', text: k, onclick: function () { sel.value = ''; pick(k); Array.prototype.forEach.call(quick.children, function (b) { b.classList.toggle('primary', b.textContent === k); }); } });
+  }));
+  sel.addEventListener('change', function () { Array.prototype.forEach.call(quick.children, function (b) { b.classList.remove('primary'); }); pick(sel.value); });
+  openSheet('通話結果：' + (i.title || i.id), el('div', null, quick, el('label', null, '其他結果', sel), extra, el('label', null, '備註', note),
+    el('div', { class: 'row' }, submit, el('button', { type: 'button', text: '取消', onclick: closeSheet }))));
+}
+function entrustSheet(i) {
+  const dt = el('input', { type: 'date', value: todayLocal() });
+  const m1 = el('input', { type: 'radio', name: 'em', value: '簽委託書', checked: true }), m2 = el('input', { type: 'radio', name: 'em', value: 'LINE同意' });
+  openSheet('回報已委託（開發進來）', el('div', null,
+    el('p', { class: 'hint', text: '房東同意委託招租才算：(a) 現場簽委託出租委託書，或 (b) 不簽，但你確認設備屋況後，用 LINE 把委託書內容傳給房東、房東回覆同意。LINE 由你本人手動傳，系統不會替你發任何訊息。' }),
+    el('label', null, m1, '簽委託書'), el('label', null, m2, 'LINE同意'), el('label', null, '同意日期', dt),
+    el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: '確認已委託', onclick: async function () {
+      const r = await call('staff.markEntrusted', { id: i.id, method: m2.checked ? 'LINE同意' : '簽委託書', agreedOn: dt.value }, '已記錄為已委託');
+      if (r) { closeSheet(); renderToday(); }
+    } }), el('button', { type: 'button', text: '取消', onclick: closeSheet }))));
+}
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch (e) {
+    const ta = el('textarea', { style: 'position:fixed;opacity:0' }); ta.value = t; document.body.append(ta); ta.select();
+    let ok = false; try { ok = document.execCommand('copy'); } catch (e2) { ok = false; } ta.remove(); return ok;
+  }
+}
+async function detailSheet(i) {
+  const r = await call('staff.leadDetail', { id: i.id });
+  if (!r) return;
+  const L = r.lead;
+  openSheet(L.title || L.id, el('div', null,
+    L.draft ? el('div', null, el('h3', { text: '私訊文案' }), el('div', { class: 'pre', text: L.draft }),
+      el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: '複製文案', onclick: async function () { toast((await copyText(L.draft)) ? '已複製，請自己貼到 LINE／591 傳送' : '複製失敗，請長按文字手動複製', false); } })),
+      el('p', { class: 'hint', text: '系統不會替你傳給房東，請你本人貼上送出。' })) : el('p', { class: 'hint', text: '沒有文案。' }),
+    el('h3', { text: '通話紀錄' }),
+    r.calls.length ? el('table', null, r.calls.map(function (c) { return el('tr', null, el('td', { text: c.at.slice(5, 16) }), el('td', { text: c.result }), el('td', { text: c.note || '' })); })) : el('p', { class: 'hint', text: '還沒有通話。' }),
+    el('div', { class: 'row' }, el('button', { type: 'button', text: '關閉', onclick: closeSheet }))));
+}
+function manualAddSheet() {
+  const f = el('form', null, ['url:591 連結（必填）', 'title:標題', 'area:地點', 'address:地址或路段', 'layout:格局坪數', 'cost:合計費用', 'ownerName:屋主名稱'].map(function (s) {
+    const p = s.split(':'); return el('label', null, p[1], el('input', { name: p[0], required: p[0] === 'url' }));
+  }), el('div', { class: 'row' }, el('button', { type: 'submit', class: 'primary', text: '加入' }), el('button', { type: 'button', text: '取消', onclick: closeSheet })));
+  f.addEventListener('submit', async function (e) {
+    e.preventDefault();
+    const o = {}; new FormData(f).forEach(function (v, k) { o[k] = String(v).trim(); });
+    const r = await call('staff.manualAdd', o);
+    if (!r) return;
+    closeSheet(); toast(r.duplicate ? '這筆已經在名單裡' : '已加入，等管理者審核'); renderToday();
+  });
+  openSheet('貼 591 連結加入', el('div', null, el('p', { class: 'hint', text: '591 自動抓取失敗時用。加入後要管理者核准文案，系統不會在 591 發任何東西。' }), f));
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState !== 'visible' || !state.idToken || state.page !== 'today') return;
+  let id = null; try { id = sessionStorage.getItem('pendingCallLead'); sessionStorage.removeItem('pendingCallLead'); } catch (e) { id = null; }
+  renderToday(true).then(function () {
+    if (!id) return;
+    api('staff.leadDetail', { id: id }).then(function (r) { if (r && r.ok) resultSheet({ id: id, title: r.lead.title, address: r.lead.address, quickResults: ['拒絕', '未接通', '有興趣', '暫不需要', '已約看'] }); });
+  });
+});
+
+/* ---------- 明天條件 ---------- */
+async function renderCond(dayArg) {
+  const day = typeof dayArg === 'string' ? dayArg : tomorrowLocal();
+  const r = await api('staff.conditionGet', { day: day });
+  if (state.page !== 'cond') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  const m = r.mine || {}, d = r.defaultCondition || {};
+  const v = function (k) { return m[k] !== undefined && m[k] !== '' && m[k] !== null ? m[k] : ''; };
+  const f = el('form', { class: 'card' }, el('h2', { text: '填開發條件' }),
+    el('label', null, '適用日', el('input', { type: 'date', name: 'day', value: r.day, min: tomorrowLocal() })),
+    el('label', null, '物件類型', el('input', { name: 'type', value: v('type'), placeholder: d.type || '' })),
+    el('label', null, '地區', el('input', { name: 'area', value: v('area'), placeholder: d.area || '' })),
+    el('label', null, '租金上限（空白＝不限）', el('input', { name: 'rentMax', inputmode: 'numeric', value: v('rentMax') })),
+    el('label', null, '範圍公里（空白＝用行政區）', el('input', { name: 'km', inputmode: 'decimal', value: v('km') })),
+    el('label', null, '想要的筆數（空白＝不限）', el('input', { name: 'count', inputmode: 'numeric', value: v('count') })),
+    el('label', null, '備註', el('input', { name: 'note', value: v('note') })),
+    el('label', null, el('input', { type: 'checkbox', name: 'paused', checked: !!m.paused }), '這天暫停開發'),
+    el('div', { class: 'row' }, el('button', { type: 'submit', class: 'primary', text: '送出' })));
+  f.elements.day.addEventListener('change', function () { renderCond(f.elements.day.value); });
+  f.addEventListener('submit', async function (e) {
+    e.preventDefault();
+    const fd = f.elements;
+    const res = await call('staff.condition', { day: fd.day.value, type: fd.type.value.trim(), area: fd.area.value.trim(), rentMax: fd.rentMax.value.trim(), km: fd.km.value.trim(),
+      count: fd.count.value.trim(), note: fd.note.value.trim(), paused: fd.paused.checked }, '已儲存');
+    if (res) renderCond(fd.day.value);
+  });
+  setView(el('div', { class: 'card' }, el('h3', { text: '怎麼運作' }),
+    el('p', { class: 'hint', text: '截止時間每天 ' + r.deadline + '。沒填就套用預設條件' + (r.defaultCondition ? '（' + (d.area || '') + '；' + (d.type || '') + '；租金不限、筆數不限）' : '（目前沒有啟用的預設條件）') + '。' + (r.allowed ? '' : '這天已超過截止：' + errText(r.reason)) })), f);
+}
+
+/* ---------- 約看 ---------- */
+async function renderAppts() {
+  const r = await api('staff.appointments', {});
+  if (state.page !== 'appts') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  setView(el('div', { class: 'card' }, el('h2', { text: '約看行程' }),
+    r.items.length ? el('table', null, r.items.map(function (a) { return el('tr', null, el('td', { text: a.start.slice(5, 16) }), el('td', { text: a.title || a.leadId }), el('td', { text: a.place }), el('td', { text: a.status })); })) : el('p', { class: 'hint', text: '目前沒有約看。通話結果選「已約看」並填看屋時間就會出現在這裡。' })));
+}
+
+/* ---------- 成效 ---------- */
+async function renderDash(period) {
+  period = typeof period === 'string' ? period : 'week';
+  const r = await api('staff.dashboard', { period: period });
+  if (state.page !== 'dash') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  const t = r.total || {};
+  setView(goalCard(r),
+    el('div', { class: 'row' }, [['today', '今天'], ['week', '本週'], ['month', '本月']].map(function (p) { return el('button', { type: 'button', class: period === p[0] ? 'primary' : '', text: p[1], onclick: function () { renderDash(p[0]); } }); })),
+    el('div', { class: 'card' }, el('h3', { text: r.from + ' ～ ' + r.to }),
+      el('p', { text: '撥打 ' + (t.calls || 0) + '　接通 ' + (t.connected || 0) + '（' + (t.rate || 0) + '%）　有興趣 ' + (t.interested || 0) + '　約看 ' + (t.viewing || 0) + '　已委託 ' + (t.signed || 0) })),
+    (r.per && r.per.length > 1) ? el('div', { class: 'card' }, el('table', null, el('tr', null, ['業務', '撥打', '接通率', '委託', '今日'].map(function (h) { return el('th', { text: h }); })),
+      r.per.map(function (x) { return el('tr', null, el('td', { text: x.name || x.email }), el('td', { text: x.calls }), el('td', { text: x.rate + '%' }), el('td', { text: x.signed }), el('td', { text: (x.current != null ? x.current : '-') + '/' + (x.goal != null ? x.goal : '-') })); }))) : null);
+}
+
+/* ---------- 管理者：總覽 ---------- */
+async function renderOverview() {
+  const r = await api('admin.overview', {});
+  if (state.page !== 'a-over') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  const kv = function (label, n, page) { return el('button', { type: 'button', class: n ? 'primary' : '', text: label + ' ' + n, onclick: function () { go(page); } }); };
+  setView(el('div', { class: 'card' }, el('h2', { text: '今日總覽 ' + r.today }), el('div', { class: 'row' },
+    kv('待審文案', r.pendingLeads, 'a-leads'), kv('已核准待貼', r.approvedToSend, 'a-leads'), kv('待核准帳號', r.pendingUsers, 'a-users'), kv('未回提問', r.openQuestions, 'a-over')),
+    el('p', { class: 'hint', text: r.sendEnabled ? '推播／寄信：已開啟' : '推播／寄信：目前關閉（M2 測試階段，不會對外發送）' })),
+    el('div', { class: 'card' }, el('h3', { text: '業務進度' + (r.pastScan ? '' : '（尚未到掃描時間）') }),
+      r.people.length ? el('table', null, el('tr', null, ['業務', '今日', '建議通數', '名單', '已開'].map(function (h) { return el('th', { text: h }); })),
+        r.people.map(function (p) { return el('tr', { style: p.red ? 'color:#b42318;font-weight:700' : '' }, el('td', { text: p.name + (p.red ? ' ⚠' : '') }), el('td', { text: p.current + '/' + p.goal }), el('td', { text: p.suggestedCalls }), el('td', { text: p.worklistCount }), el('td', { text: p.opened ? '是' : '否' })); })) : el('p', { class: 'hint', text: '還沒有已開通的業務。' })),
+    r.openQuestions ? await questionsCard() : null);
+}
+async function questionsCard() {
+  const r = await api('admin.questions', {});
+  if (!r || r.ok === false) return null;
+  return el('div', { class: 'card' }, el('h3', { text: '未回提問' }), r.items.map(function (q) {
+    return el('div', null, el('div', { text: q.by + '：' + q.text }), el('div', { class: 'hint', text: q.at + (q.leadId ? '　' + q.leadId : '') }),
+      el('button', { type: 'button', text: '標記已回', onclick: async function () { if (await call('admin.answerQuestion', { id: q.id }, '已標記')) renderOverview(); } }));
+  }));
+}
+
+/* ---------- 管理者：審核 ---------- */
+async function renderLeads() {
+  const r = await api('admin.leads', {});
+  if (state.page !== 'a-leads') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  const cards = r.items.map(function (l) {
+    const ta = el('textarea', { text: l.draft || '' }); ta.value = l.draft || '';
+    const pending = l.status === '待核准文案';
+    return el('div', { class: 'card lead' }, el('div', null, el('span', { class: 'badge ' + (pending ? 'amber' : 'green'), text: l.status }), el('span', { class: 'badge', text: l.source || '' })),
+      el('h3', null, l.url ? el('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title || l.id }) : (l.title || l.id)),
+      el('div', { class: 'meta', text: [l.area, l.address, l.layout, l.cost ? '$' + l.cost : '', l.salesName ? '負責 ' + l.salesName : '未指派'].filter(Boolean).join('・') }),
+      el('label', null, '私訊文案（可修改後核准）', ta),
+      el('div', { class: 'row' }, pending ? [
+        el('button', { type: 'button', class: 'primary', text: '核准', onclick: async function () { if (await call('admin.approveLead', { id: l.id, draft: ta.value }, '已核准')) renderLeads(); } }),
+        el('button', { type: 'button', text: '略過', onclick: async function () { if (await call('admin.skipLead', { id: l.id }, '已略過')) renderLeads(); } })
+      ] : [
+        el('button', { type: 'button', text: '複製文案', onclick: async function () { toast((await copyText(ta.value)) ? '已複製，請自己貼上送出' : '複製失敗', false); } }),
+        el('button', { type: 'button', class: 'primary', text: '我已手動貼出（標記已留言）', onclick: async function () { if (await call('admin.markCommented', { id: l.id }, '已標記已留言')) renderLeads(); } })
+      ]));
+  });
+  const idIn = el('input', { placeholder: 'HL-12345678' }), toIn = el('input', { placeholder: '業務姓名或信箱' });
+  setView(el('div', { class: 'card' }, el('h2', { text: '文案審核（' + r.total + '）' }), el('p', { class: 'hint', text: '核准後由人手動貼到 591；系統不會自動留言、不會傳給房東。' })), cards,
+    el('div', { class: 'card' }, el('h3', { text: '改派名單' }), el('label', null, '列ID', idIn), el('label', null, '改派給', toIn),
+      el('button', { type: 'button', text: '改派', onclick: async function () { if (await call('admin.reassign', { id: idIn.value.trim(), to: toIn.value.trim() }, '已改派')) { idIn.value = ''; toIn.value = ''; } } })));
+}
+
+/* ---------- 管理者：帳號 ---------- */
+async function renderUsers() {
+  const r = await api('admin.users', {});
+  if (state.page !== 'a-users') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  setView(el('div', { class: 'card' }, el('h2', { text: '帳號核准' }), el('p', { class: 'hint', text: '新人用 Google 登入註冊後會出現在這裡，核准才能使用。' }),
+    r.items.map(function (u) {
+      return el('div', { class: 'card' }, el('strong', { text: u.name }), ' ', el('span', { class: 'badge', text: u.role }), el('span', { class: 'badge ' + (u.status === '已核准' ? 'green' : (u.status === '待核准' ? 'amber' : 'red')), text: u.status }),
+        el('div', { class: 'hint', text: u.email + (u.notifyStatus ? '　通知：' + u.notifyStatus : '') }),
+        el('div', { class: 'row' }, u.status !== '已核准' ? el('button', { type: 'button', class: 'primary', text: '核准', onclick: async function () { if (await call('admin.approveUser', { email: u.email, role: u.role === 'admin' ? 'admin' : 'sales' }, '已核准')) renderUsers(); } }) : null,
+          (u.status === '已核准' && u.email !== state.email) ? el('button', { type: 'button', class: 'danger', text: '停用', onclick: async function () { if (confirm('確定停用 ' + u.name + '？')) { if (await call('admin.disableUser', { email: u.email }, '已停用')) renderUsers(); } } }) : null));
+    })));
+}
+
+/* ---------- 管理者：紀錄、設定 ---------- */
+async function renderAudit() {
+  const r = await api('admin.audit', { limit: 100 });
+  if (state.page !== 'a-audit') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  setView(el('div', { class: 'card' }, el('h2', { text: '操作紀錄（最近 100 筆）' }), el('p', { class: 'hint', text: '電話一律不會寫進紀錄。' }),
+    el('table', null, r.items.map(function (a) { return el('tr', null, el('td', { text: String(a.at).slice(5, 16) }), el('td', { text: a.action }), el('td', { text: (a.actor || '').split('@')[0] }), el('td', { text: a.entityId })); }))));
+}
+async function renderSettings() {
+  const r = await api('admin.settings', {});
+  if (state.page !== 'a-set') return;
+  if (!r || r.ok === false) { setView(el('p', { class: 'err', text: errText(r && r.error) })); return; }
+  setView(el('div', { class: 'card' }, el('h2', { text: '系統設定' }), el('p', { class: 'hint', text: '例如 daily_signed_goal（每人每天目標，預設 2）、call_cap_min／max（建議通數上下限）、behind_check_time（午後補單時間）。' }),
+    r.items.filter(function (s) { return s.key.indexOf('first_sweep_done:') !== 0 && s.key !== 'behind_check_ran_on'; }).map(function (s) {
+      const inp = el('input', { value: s.value });
+      return el('label', null, s.key + (s.note ? '（' + s.note + '）' : ''), inp, el('button', { type: 'button', text: '儲存', onclick: async function () { await call('admin.setSetting', { key: s.key, value: inp.value.trim() }, '已儲存'); } }));
+    })));
+}
+
+/* ---------- 通知與安裝 ---------- */
+async function enablePush() {
+  const msg = $('pushMsg');
+  try {
+    if (!('serviceWorker' in navigator) || !('Notification' in window)) { msg.textContent = platform() === 'ios' ? 'iPhone 要先「加入主畫面」，從主畫面圖示開啟後才能開推播（需 iOS 16.4 以上）。' : '這個瀏覽器不支援網頁推播。'; return; }
+    if (platform() === 'ios' && !isStandalone()) { msg.textContent = '請先用 Safari「分享 → 加入主畫面」，再從主畫面圖示開啟本頁後按這個按鈕。'; return; }
+    if (!CFG.FIREBASE || !CFG.FIREBASE.projectId || !CFG.VAPID_PUBLIC_KEY) { msg.textContent = 'config.js 尚未填入 Firebase 設定與 VAPID 公開金鑰。'; return; }
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { msg.textContent = '你沒有允許通知。請到手機設定 → 通知 → 心巢開發 開啟。'; return; }
+    const reg = await navigator.serviceWorker.register('firebase-messaging-sw.js');
+    await navigator.serviceWorker.ready;
+    const A = await import('https://www.gstatic.com/firebasejs/' + FB_VERSION + '/firebase-app.js');
+    const M = await import('https://www.gstatic.com/firebasejs/' + FB_VERSION + '/firebase-messaging.js');
+    if (!(await M.isSupported())) { msg.textContent = '這個瀏覽器不支援 Firebase 推播。'; return; }
+    const app = A.getApps().length ? A.getApp() : A.initializeApp(CFG.FIREBASE);
+    const messaging = M.getMessaging(app);
+    const token = await M.getToken(messaging, { vapidKey: CFG.VAPID_PUBLIC_KEY, serviceWorkerRegistration: reg });
+    if (!token) { msg.textContent = '拿不到推播代碼，請稍後再試。'; return; }
+    M.onMessage(messaging, function (p) { const d = (p && p.data) || {}; toast((d.title || '通知') + '：' + (d.body || '')); });
+    const r = await call('staff.registerPush', { token: token, platform: platform() + (isStandalone() ? '-pwa' : '-web') }, '已開啟推播');
+    msg.textContent = r ? '已開啟。目前系統仍在測試階段，管理者開啟發送後才會收到通知。' : '註冊失敗，請再按一次。';
+  } catch (e) { msg.textContent = '開啟失敗：' + (e && e.message ? e.message : e); }
+}
+function renderMore() {
+  const p = platform();
+  const q = el('textarea', { placeholder: '想問管理者的事（只有管理者看得到）' });
+  setView(el('div', { class: 'card' }, el('h2', { text: '推播通知' }),
+    el('p', { class: 'hint', text: '狀態：' + ('Notification' in window ? ('權限 ' + Notification.permission) : '不支援') + '；' + (isStandalone() ? '已從主畫面開啟' : '尚未從主畫面開啟') }),
+    el('button', { type: 'button', class: 'primary', text: '開啟網頁推播', onclick: enablePush }), el('p', { id: 'pushMsg', class: 'err' })),
+    el('div', { class: 'card' }, el('h2', { text: '安裝到手機主畫面' }),
+      p !== 'android' ? el('div', null, el('h3', { text: 'iPhone（iOS 16.4 以上）' }), el('ol', null, el('li', { text: '用 Safari 開這個網址（不要用 LINE 或 Chrome 內建瀏覽器）' }), el('li', { text: '點下方「分享」按鈕 → 「加入主畫面」→ 「加入」' }), el('li', { text: '從主畫面「心巢開發」圖示打開，再到本頁按「開啟網頁推播」並選允許' }))) : null,
+      p !== 'ios' ? el('div', null, el('h3', { text: 'Android（Chrome）' }), el('ol', null, el('li', { text: '用 Chrome 開這個網址' }), el('li', { text: '右上角 ⋮ → 「安裝應用程式」或「加到主畫面」' }), el('li', { text: '從主畫面圖示打開，再按「開啟網頁推播」並選允許' }))) : null),
+    el('div', { class: 'card' }, el('h2', { text: '問管理者' }), q, el('div', { class: 'row' }, el('button', { type: 'button', text: '送出', onclick: async function () {
+      if (!q.value.trim()) return; if (await call('staff.question', { text: q.value.trim() }, '已送出')) q.value = '';
+    } }))),
+    el('div', { class: 'card' }, el('p', { class: 'hint', text: '版本：M2。系統不會自動傳訊息給房東；LINE 與私訊都由你本人手動發送。' })));
+}
+
+/* ---------- 啟動 ---------- */
+$('formRegister').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const r = await api('me.register', { name: String(fd.get('name')).trim(), phone: String(fd.get('phone')).trim() });
+  $('registerMsg').textContent = (!r || r.ok === false) ? errText(r && r.error) : '';
+  if (r && r.ok) afterLogin();
+});
+$('btnRecheck').addEventListener('click', afterLogin);
+$('btnReregister').addEventListener('click', function () { $('regEmail').textContent = state.email; show('screenDisabled', false); show('screenRegister', true); });
+$('btnLogout').addEventListener('click', function () { logoutUi(''); });
+$('sheetMask').addEventListener('click', closeSheet);
+if ('serviceWorker' in navigator) window.addEventListener('load', function () { navigator.serviceWorker.register('firebase-messaging-sw.js').catch(function () { /* 安裝體驗用，失敗不影響使用 */ }); });
+if (!configOk()) show('screenSetup', true);
+else { show('screenLogin', true); initGoogle(); }

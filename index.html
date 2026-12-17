@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1a3a2a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="心巢開發">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>心巢｜桃園房東開發</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header id="topbar">
+    <div>
+      <strong>心巢｜桃園房東開發</strong>
+      <div id="who" class="who">尚未登入</div>
+    </div>
+    <button id="btnLogout" class="ghost hidden" type="button">登出</button>
+  </header>
+
+  <nav id="nav" class="hidden" aria-label="主選單"></nav>
+
+  <main id="main">
+    <section id="screenSetup" class="card hidden">
+      <h2>尚未完成設定</h2>
+      <p>找不到 <code>config.js</code>，或裡面還有空白。請依「部署步驟」把 <code>config.example.js</code> 複製成 <code>config.js</code> 並填入公開設定。</p>
+    </section>
+
+    <section id="screenLogin" class="card hidden">
+      <h2>用 Google 帳號登入</h2>
+      <p>請用你自己的 Google 帳號登入。第一次要先填註冊資料，等管理者核准後才能使用。</p>
+      <div id="googleBtn"></div>
+      <p class="hint">系統不會自動傳訊息給房東；私訊與 LINE 都由你本人手動發送。</p>
+      <p id="loginMsg" class="err"></p>
+    </section>
+
+    <section id="screenRegister" class="card hidden">
+      <h2>註冊（等管理者核准）</h2>
+      <p>Google 帳號：<strong id="regEmail"></strong></p>
+      <form id="formRegister">
+        <label>姓名<input name="name" required autocomplete="name"></label>
+        <label>電話<input name="phone" required inputmode="tel" autocomplete="tel" placeholder="0912345678"></label>
+        <button type="submit" class="primary">送出註冊</button>
+      </form>
+      <p id="registerMsg" class="err"></p>
+    </section>
+
+    <section id="screenPending" class="card hidden">
+      <h2>已送出，等待開通</h2>
+      <p>你的註冊已交給管理者。核准後重新整理本頁就能使用。</p>
+      <button id="btnRecheck" type="button" class="primary">重新檢查</button>
+    </section>
+
+    <section id="screenDisabled" class="card hidden">
+      <h2>帳號已停用</h2>
+      <p>如要重新使用，請按下方重新送出註冊，管理者核准後即可。</p>
+      <button id="btnReregister" type="button" class="primary">重新送出註冊</button>
+    </section>
+
+    <div id="view" class="hidden"></div>
+  </main>
+
+  <div id="sheetMask" class="mask hidden"></div>
+  <div id="sheet" class="sheet hidden" role="dialog" aria-modal="true"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="config.js"></script>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
