@@ -215,19 +215,46 @@ function leadCard(i, isExtra) {
     i.advice ? el('div', { class: 'advice', text: '建議：' + i.advice + (i.nextDay ? '（追蹤日 ' + i.nextDay + '）' : '') }) : null,
     i.note ? el('div', { class: 'meta', text: '備註：' + i.note }) : null,
     el('div', { class: 'row' },
-      el('button', { type: 'button', class: 'primary', text: i.hasPhone ? '撥打' : '補電話', onclick: function () { i.hasPhone ? dialSheet(i) : phoneSheet(i); } }),
+      (function () {
+        const notePhone = extractPhoneFromNote(i.note);
+        const canCall = !!(i.hasPhone || notePhone);
+        return el('button', { type: 'button', class: 'primary', text: canCall ? '撥打電話' : '補電話', onclick: function () {
+          if (notePhone) { triggerDirectCall(i.id, notePhone); return; }
+          i.hasPhone ? dialSheet(i) : phoneSheet(i);
+        } });
+      })(),
       el('button', { type: 'button', text: '回報結果', onclick: function () { resultSheet(i); } }),
       el('button', { type: 'button', text: '已委託', onclick: function () { entrustSheet(i); } }),
       el('button', { type: 'button', text: '文案／紀錄', onclick: function () { detailSheet(i); } })));
 }
 
+function extractPhoneFromNote(note) {
+  const s = String(note || '');
+  const m = s.match(/(?:電話|手機|聯絡|Tel|TEL)[：:\s]*([0-9][0-9\-\s]{7,13}[0-9])/)
+    || s.match(/(09\d{2}[-\s]?\d{3}[-\s]?\d{3})/)
+    || s.match(/(0[2-8][-\s]?\d{3,4}[-\s]?\d{4})/);
+  return m ? m[1].trim() : '';
+}
+function cleanTelNumber(phone) {
+  return String(phone || '').replace(/[^0-9+*#]/g, '');
+}
+function triggerDirectCall(leadId, phone) {
+  const clean = cleanTelNumber(phone);
+  if (!clean) return false;
+  try { sessionStorage.setItem('pendingCallLead', leadId); } catch (e) { /* ignore */ }
+  window.location.href = 'tel:' + clean;
+  return true;
+}
 async function dialSheet(i) {
   const r = await call('staff.phone.get', { id: i.id });
   if (!r) return;
-  if (!r.phone) { phoneSheet(i); return; }
-  const a = el('a', { class: 'telbtn', href: 'tel:' + r.phone, text: '撥給 ' + (i.ownerName || '房東') + '（' + r.phone + '）',
+  const phone = r.phone || extractPhoneFromNote(i.note);
+  if (!phone) { phoneSheet(i); return; }
+  const clean = cleanTelNumber(phone);
+  triggerDirectCall(i.id, phone);
+  const a = el('a', { class: 'telbtn', href: 'tel:' + clean, text: '若未自動撥出，點此撥給 ' + (i.ownerName || '房東') + '（' + phone + '）',
     onclick: function () { try { sessionStorage.setItem('pendingCallLead', i.id); } catch (e) { /* ignore */ } } });
-  openSheet('撥打電話', el('div', null, el('p', { class: 'hint', text: '每次查看電話都會留下紀錄。打完回到這裡，會自動跳出回報視窗。' }), a,
+  openSheet('撥打電話', el('div', null, el('p', { class: 'hint', text: '已喚起手機撥號。打完回到這裡，會自動跳出回報視窗。' }), a,
     el('div', { class: 'row' }, el('button', { type: 'button', text: '修改電話', onclick: function () { phoneSheet(i); } }), el('button', { type: 'button', text: '關閉', onclick: closeSheet }))));
 }
 function phoneSheet(i) {
@@ -394,7 +421,14 @@ function contactedCard(i) {
     el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '591 連結' }), link),
     el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '房東姓名' }), el('span', { text: i.ownerName || '（未填）' })),
     el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '房東電話' }),
-      el('button', { type: 'button', class: 'primary small', text: i.hasPhone ? '📞 查看／撥打電話' : '＋ 補電話', onclick: function () { i.hasPhone ? dialSheet(i) : phoneSheet(i); } })),
+      (function () {
+        const notePhone = extractPhoneFromNote(i.note);
+        const canCall = !!(i.hasPhone || notePhone);
+        return el('button', { type: 'button', class: 'primary small', text: notePhone ? ('📞 撥打 ' + notePhone) : (i.hasPhone ? '📞 撥打電話' : '＋ 補電話'), onclick: function () {
+          if (notePhone) { triggerDirectCall(i.id, notePhone); return; }
+          i.hasPhone ? dialSheet(i) : phoneSheet(i);
+        } });
+      })()),
     (isAdmin() || i.staffName) ? el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '負責業務' }), el('span', { text: i.staffName || '（未指派）' })) : null,
     el('div', { class: 'ct-line' }, el('span', { class: 'ct-k', text: '最後通話' }), el('span', { text: (i.lastCallAt ? i.lastCallAt.slice(0, 16) : '—') + '・' + (i.lastResult || '尚無結果') + '・共 ' + (i.callCount || 0) + ' 通' })),
     el('div', { class: 'note-box' }, el('b', { text: '備註：' }), i.note || '（無）'),
