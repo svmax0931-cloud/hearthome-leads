@@ -579,7 +579,15 @@ async function renderLeads() {
       ]));
   });
   const idIn = el('input', { placeholder: 'HL-12345678' }), toIn = el('input', { placeholder: '業務姓名或信箱' });
-  setView(el('div', { class: 'card' }, el('h2', { text: '文案審核（' + r.total + '）' }), el('p', { class: 'hint', text: '核准後由人手動貼到 591；系統不會自動留言、不會傳給房東。' })), cards,
+  const pendingN = r.items.filter(function (l) { return l.status === '待核准文案'; }).length;
+  const approveAll = pendingN > 0 ? el('div', { class: 'card approve-all' },
+    el('button', { type: 'button', class: 'primary approve-all-btn', text: '全部核准（' + pendingN + ' 筆）', onclick: async function () {
+      if (!window.confirm('確定要一次核准目前全部 ' + pendingN + ' 筆待審名單嗎？核准後將進入 591 私訊發送佇列。')) return;
+      const res = await call('admin.approveAllLeads', {}, '已全部核准');
+      if (res) renderLeads();
+    } }),
+    el('p', { class: 'hint', text: '一次核准目前全部待審文案；核准前請先確認各筆文案內容。' })) : null;
+  setView(el('div', { class: 'card' }, el('h2', { text: '文案審核（' + r.total + '）' }), el('p', { class: 'hint', text: '核准後由人手動貼到 591；系統不會自動留言、不會傳給房東。' })), approveAll, cards,
     el('div', { class: 'card' }, el('h3', { text: '改派名單' }), el('label', null, '列ID', idIn), el('label', null, '改派給', toIn),
       el('button', { type: 'button', text: '改派', onclick: async function () { if (await call('admin.reassign', { id: idIn.value.trim(), to: toIn.value.trim() }, '已改派')) { idIn.value = ''; toIn.value = ''; } } })));
 }

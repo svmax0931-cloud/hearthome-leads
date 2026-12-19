@@ -66,3 +66,8 @@ a.lnk591 { color:var(--accent); font-weight:600; }
 .note-box { margin-top:8px; padding:8px; background:#f6f3ee; border-radius:8px; font-size:14px; white-space:pre-wrap; }
 .calls { margin-top:8px; }
 .calls td { font-size:13px; }
+
+/* 管理者審核：全部核准 */
+.approve-all { border:2px solid var(--accent); }
+.approve-all .approve-all-btn { width:100%; font-size:17px; font-weight:700; padding:14px; }
+.approve-all .hint { margin:8px 0 0; }
