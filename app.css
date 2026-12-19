@@ -71,3 +71,7 @@ a.lnk591 { color:var(--accent); font-weight:600; }
 .approve-all { border:2px solid var(--accent); }
 .approve-all .approve-all-btn { width:100%; font-size:17px; font-weight:700; padding:14px; }
 .approve-all .hint { margin:8px 0 0; }
+.assign-row { display:flex; align-items:center; gap:8px; margin-top:10px; padding-top:8px; border-top:1px dashed var(--line); }
+.assign-k { font-size:13px; color:var(--mute); white-space:nowrap; }
+.assign-sel { flex:1 1 auto; margin-top:0; padding:7px 10px; font-size:14px; }
+.assign-btn { flex:0 0 auto; white-space:nowrap; padding:7px 12px; font-size:14px; }
